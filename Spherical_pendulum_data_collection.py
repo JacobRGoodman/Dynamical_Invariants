@@ -98,7 +98,7 @@ def rod_points_world(theta, phi, l, s_list):
     """
     Given angles (theta,phi), the position of points along the pendulum in R^3 are given by:
       r_hat = [slsin(theta)cos(phi), slsin(theta)sin(phi), slcos(theta)]
-      with s in [0,1]. 
+      with s in [0,1].
       We sample such points for a given list of s values.
     """
     st = np.sin(theta)
@@ -304,22 +304,7 @@ def build_random_lag_pairs(
     lag_choices=(4, 8, 16, 32, 64),
     n_max: int = 128,
 ):
-    """Create training pairs (y_k^i, y_{k+n}^i) with random lags.
-
-    Args:
-        Y_by_traj: (n_traj, T, m)
-        rng: numpy Generator
-        lag_choices: candidate lags (in steps). For each k we sample uniformly
-            among those <= min(n_max, T-1-k). If none are feasible, we fall back
-            to the largest feasible lag.
-        n_max: cap on lag.
-
-    Returns:
-        Y0, Y1: (num_pairs, m)
-        traj_id: (num_pairs,)
-        k0, k1: (num_pairs,)
-        lag: (num_pairs,)
-    """
+    """Create training pairs (y_k^i, y_{k+n}^i) with random lags."""
     n_traj, T, m = Y_by_traj.shape
 
     num_pairs = n_traj * (T - 1)
@@ -340,7 +325,6 @@ def build_random_lag_pairs(
             if feasible:
                 n = int(rng.choice(feasible))
             else:
-                # Fall back: choose the largest feasible lag (at least 1)
                 n = int(max(1, max_lag_here))
             Y0[idx] = Y_by_traj[i, k]
             Y1[idx] = Y_by_traj[i, k + n]
@@ -351,22 +335,12 @@ def build_random_lag_pairs(
             idx += 1
     return Y0, Y1, traj_id, k0, k1, lag
 
+
 def build_time_lag_pairs(
     Y_by_traj: np.ndarray,
     lag_time: int = 1,
 ):
-    """Create short-lag temporal pairs (y_k^i, y_{k+lag_time}^i) for smoothness penalties.
-
-    Args:
-        Y_by_traj: (n_traj, T, m)
-        lag_time: positive integer lag (usually 1). Must satisfy lag_time < T.
-
-    Returns:
-        Y0_time, Y1_time: (num_time_pairs, m)
-        traj_id_time: (num_time_pairs,)
-        k0_time, k1_time: (num_time_pairs,)
-        lag_time_arr: (num_time_pairs,) filled with lag_time
-    """
+    """Create short-lag temporal pairs (y_k^i, y_{k+lag_time}^i) for smoothness penalties."""
     n_traj, T, m = Y_by_traj.shape
     lag_time = int(lag_time)
     if lag_time <= 0:
@@ -398,16 +372,30 @@ def build_time_lag_pairs(
 
 def default_two_cameras():
     """Two fixed orthographic cameras with known extrinsics"""
-    # Camera 1
     R1 = rotation_matrix_from_euler_xyz(rx=np.deg2rad(-20), ry=np.deg2rad(30), rz=np.deg2rad(0))
     C1 = np.array([0.0, 0.0, -3.0], dtype=float)
     cam1 = OrthoCamera(R_wc=R1, C_w=C1, scale=300.0)
 
-    # Camera 2: yawed around vertical + slightly different tilt
     R2 = rotation_matrix_from_euler_xyz(rx=np.deg2rad(-15), ry=np.deg2rad(-35), rz=np.deg2rad(0))
     C2 = np.array([0.0, 0.0, -3.0], dtype=float)
     cam2 = OrthoCamera(R_wc=R2, C_w=C2, scale=300.0)
     return [cam1, cam2]
+
+
+def _sample_experiment_params(
+    rng,
+    n_experiments: int,
+    m_range=(0.5, 2.0),
+    l_range=(0.5, 2.0),
+    g: float = 9.81,
+):
+    """Sample a list of experiment parameter sets (m, l, g)."""
+    exps = []
+    for _ in range(int(n_experiments)):
+        m_i = float(rng.uniform(m_range[0], m_range[1]))
+        l_i = float(rng.uniform(l_range[0], l_range[1]))
+        exps.append(SphericalPendulumParams(m=m_i, l=l_i, g=float(g)))
+    return exps
 
 
 def generate_multiview_randomlag_dataset_npz(
@@ -417,23 +405,30 @@ def generate_multiview_randomlag_dataset_npz(
     dt: float = 0.01,
     params: SphericalPendulumParams = SphericalPendulumParams(),
     s_list=(0.33, 0.66, 1.0),
+    fixed_marker_radii=None,  # NEW: absolute marker radii (meters), shared across experiments
     cameras=None,
     noise_std: float = 0.2,
     seed: int = 0,
     n_max_lag: int = 128,
     lag_choices=(4, 8, 16, 32, 64),
     save_full_trajectories: bool = True,
-    lag_time: int = 1,   # <-- ADD THIS
-):
+    lag_time: int = 1,
 
+    # multi-experiment controls
+    n_experiments: int = 1,
+    m_range=(0.5, 2.0),
+    l_range=(0.5, 2.0),
+    vary_params_across_experiments: bool = True,
+):
     """Generate a multi-view, random-lag pair dataset and save to .npz.
 
-    The measurement vector is the concatenation of all cameras and markers:
-        y_k in R^m, m = V * N_points * 2.
+    Supports combining data from multiple experiments with different physical
+    parameters (m, l), while keeping the output format compatible with the
+    existing training/testing code.
 
-    We augment each measurement y_k with a finite-difference velocity proxy
-    (computed from the full trajectory) and then sample multi-scale random-lag
-    pairs (y_k^i, y_{k+n}^i).
+    If fixed_marker_radii is provided, those are interpreted as absolute marker
+    radii (meters from the pivot) shared across all experiments. For each
+    experiment with rod length l, the internal s_list is computed as r/l.
     """
     if cameras is None:
         cameras = default_two_cameras()
@@ -443,34 +438,134 @@ def generate_multiview_randomlag_dataset_npz(
     if len(lag_choices) > 0:
         n_max_lag = int(max(int(n_max_lag), max(lag_choices)))
 
+    n_experiments = int(max(1, n_experiments))
     rng = np.random.default_rng(seed)
 
-    # Determine T and m by a single dry run.
+    # ------------------------------------------------------------
+    # Choose experiment parameter sets (first pass: dry-run sizing)
+    # ------------------------------------------------------------
+    if vary_params_across_experiments and n_experiments > 1:
+        exp_params_list = _sample_experiment_params(
+            rng=rng,
+            n_experiments=n_experiments,
+            m_range=m_range,
+            l_range=l_range,
+            g=params.g,
+        )
+    else:
+        exp_params_list = [SphericalPendulumParams(m=params.m, l=params.l, g=params.g) for _ in range(n_experiments)]
+
+    # Split trajectories across experiments as evenly as possible
+    trajs_per_exp = np.full(n_experiments, n_traj // n_experiments, dtype=int)
+    trajs_per_exp[: (n_traj % n_experiments)] += 1
+
+    # NOTE: We can validate fixed_marker_radii against this first pass too (cheap), but
+    # final validation is done after RNG reset and experiment re-sampling.
+
+    # ------------------------------------------------------------
+    # Dry run to determine T and raw measurement dimension m
+    # ------------------------------------------------------------
+    dry_params = exp_params_list[0]
+
+    # Build per-experiment marker layout helper for the dry run (using current exp_params_list)
+    if fixed_marker_radii is not None:
+        fixed_marker_radii = tuple(float(r) for r in fixed_marker_radii)
+        if len(fixed_marker_radii) == 0:
+            raise ValueError("fixed_marker_radii must be non-empty if provided.")
+        if any(r < 0.0 for r in fixed_marker_radii):
+            raise ValueError("fixed_marker_radii must be nonnegative.")
+        l_min_exp_dry = min(float(p_i.l) for p_i in exp_params_list) if len(exp_params_list) > 0 else float(params.l)
+        if max(fixed_marker_radii) > l_min_exp_dry + 1e-12:
+            raise ValueError(
+                f"fixed_marker_radii={fixed_marker_radii} do not fit on all rods. "
+                f"Need max(radius) <= min experiment length = {l_min_exp_dry:.6g}."
+            )
+
+        def s_list_for_params(p_exp):
+            return tuple(float(r / p_exp.l) for r in fixed_marker_radii)
+    else:
+        def s_list_for_params(p_exp):
+            return tuple(float(s) for s in s_list)
+
     x0_test = sample_initial_condition(rng)
     t, _state, y_flat, _y_views = simulate_and_measure_multiview(
-        x0_test, params=params, cameras=cameras, s_list=s_list, t_span=t_span, dt=dt,
-        noise_std=noise_std, rng=rng
+        x0_test,
+        params=dry_params,
+        cameras=cameras,
+        s_list=s_list_for_params(dry_params),  # CHANGED
+        t_span=t_span,
+        dt=dt,
+        noise_std=noise_std,
+        rng=rng,
     )
     T, m = y_flat.shape
 
+    # Allocate storage for all trajectories
     Y = np.zeros((n_traj, T, m), dtype=np.float32)
     X0 = np.zeros((n_traj, 4), dtype=np.float64)
 
+    # Bookkeeping for multi-experiment provenance
+    exp_id_by_traj = np.zeros((n_traj,), dtype=np.int64)
+    params_by_traj = np.zeros((n_traj, 3), dtype=np.float64)  # columns = [m, l, g]
+
     # Reset RNG so dataset is reproducible and independent of the dry run.
     rng = np.random.default_rng(seed)
-    for i in range(n_traj):
-        x0 = sample_initial_condition(rng)
-        X0[i] = x0
-        t_i, _state_i, y_flat_i, _y_views_i = simulate_and_measure_multiview(
-            x0, params=params, cameras=cameras, s_list=s_list, t_span=t_span, dt=dt,
-            noise_std=noise_std, rng=rng
-        )
-        if len(t_i) != len(t) or np.max(np.abs(t_i - t)) > 1e-12:
-            raise RuntimeError("Time grid mismatch across trajectories; check dt/t_span.")
-        Y[i] = y_flat_i
 
-    """ Add a velocity proxy so the learning code has access to (approximately)
-    (y(t), y'(t))."""
+    # Re-sample experiment params after RNG reset so exact reproducibility is tied to `seed`
+    if vary_params_across_experiments and n_experiments > 1:
+        exp_params_list = _sample_experiment_params(
+            rng=rng,
+            n_experiments=n_experiments,
+            m_range=m_range,
+            l_range=l_range,
+            g=params.g,
+        )
+    else:
+        exp_params_list = [SphericalPendulumParams(m=params.m, l=params.l, g=params.g) for _ in range(n_experiments)]
+
+    # Rebuild marker-layout helper using the FINAL experiment list (after RNG reset)
+    if fixed_marker_radii is not None:
+        l_min_exp = min(float(p_i.l) for p_i in exp_params_list) if len(exp_params_list) > 0 else float(params.l)
+        if max(fixed_marker_radii) > l_min_exp + 1e-12:
+            raise ValueError(
+                f"fixed_marker_radii={fixed_marker_radii} do not fit on all rods. "
+                f"Need max(radius) <= min experiment length = {l_min_exp:.6g}."
+            )
+
+        def s_list_for_params(p_exp):
+            return tuple(float(r / p_exp.l) for r in fixed_marker_radii)
+    else:
+        def s_list_for_params(p_exp):
+            return tuple(float(s) for s in s_list)
+
+    global_traj_idx = 0
+    for exp_id, (p_exp, n_this_exp) in enumerate(zip(exp_params_list, trajs_per_exp)):
+        for _ in range(int(n_this_exp)):
+            x0 = sample_initial_condition(rng)
+            X0[global_traj_idx] = x0
+            exp_id_by_traj[global_traj_idx] = exp_id
+            params_by_traj[global_traj_idx] = np.array([p_exp.m, p_exp.l, p_exp.g], dtype=np.float64)
+
+            t_i, _state_i, y_flat_i, _y_views_i = simulate_and_measure_multiview(
+                x0,
+                params=p_exp,
+                cameras=cameras,
+                s_list=s_list_for_params(p_exp),  # CHANGED
+                t_span=t_span,
+                dt=dt,
+                noise_std=noise_std,
+                rng=rng,
+            )
+            if len(t_i) != len(t) or np.max(np.abs(t_i - t)) > 1e-12:
+                raise RuntimeError("Time grid mismatch across trajectories; check dt/t_span.")
+
+            Y[global_traj_idx] = y_flat_i
+            global_traj_idx += 1
+
+    if global_traj_idx != n_traj:
+        raise RuntimeError(f"Internal error: filled {global_traj_idx} trajectories, expected {n_traj}.")
+
+    # Add velocity proxy so learning code sees approximately (y(t), y'(t))
     Y_aug = add_velocity_features(Y, dt=dt)  # (n_traj, T, 2m)
 
     # Build multi-scale random-lag pairs
@@ -481,12 +576,15 @@ def generate_multiview_randomlag_dataset_npz(
         n_max=n_max_lag,
     )
 
-        # Build short-lag temporal pairs for temporal smoothness penalties
+    # Build short-lag temporal pairs for temporal smoothness penalties
     Y0_time, Y1_time, traj_id_time, k0_time, k1_time, lag_time_arr = build_time_lag_pairs(
         Y_aug,
         lag_time=lag_time,
     )
 
+    # Pair-level experiment IDs (optional, but useful for analysis/debugging)
+    exp_id_pairs = exp_id_by_traj[traj_id]
+    exp_id_time_pairs = exp_id_by_traj[traj_id_time]
 
     meta = {
         "n_traj": int(n_traj),
@@ -495,7 +593,9 @@ def generate_multiview_randomlag_dataset_npz(
         "m": int(Y_aug.shape[-1]),
         "dt": float(dt),
         "t_span": [float(t_span[0]), float(t_span[1])],
-        "s_list": list(map(float, s_list)),
+        "s_list": list(map(float, s_list)),  # kept for backward compatibility
+        "fixed_marker_radii": None if fixed_marker_radii is None else list(map(float, fixed_marker_radii)),
+        "marker_parameterization": "absolute_radii" if fixed_marker_radii is not None else "fractional_s_list",
         "noise_std": float(noise_std),
         "n_cameras": int(len(cameras)),
         "camera_scales": [float(getattr(c, "scale", 1.0)) for c in cameras],
@@ -503,17 +603,25 @@ def generate_multiview_randomlag_dataset_npz(
         "n_max_lag": int(n_max_lag),
         "lag_choices": list(map(int, lag_choices)),
         "has_velocity_features": True,
-        "pos_dim": int(m),                 # original measurement dimension (before velocity augmentation)
-        "vel_dim": int(m),                 # same size, since Y_aug = [pos, vel]
-        "feature_layout": "pos_then_vel",  # explicit ordering
-        "lag_time": int(lag_time),         # store temporal lag used for time pairs
-
+        "pos_dim": int(m),
+        "vel_dim": int(m),
+        "feature_layout": "pos_then_vel",
+        "lag_time": int(lag_time),
         "measurement_layout": "concat_views_then_markers_then_uv",
+
+        # multi-experiment metadata
+        "multi_experiment": bool(n_experiments > 1 and vary_params_across_experiments),
+        "n_experiments": int(n_experiments),
+        "m_range": [float(m_range[0]), float(m_range[1])],
+        "l_range": [float(l_range[0]), float(l_range[1])],
+        "g_fixed": float(params.g),
+        "experiments": [
+            {"exp_id": int(i), "m": float(p_i.m), "l": float(p_i.l), "g": float(p_i.g), "n_traj": int(trajs_per_exp[i])}
+            for i, p_i in enumerate(exp_params_list)
+        ],
     }
 
     # Record full camera parameters needed to reproduce the measurement map.
-    # Without this, any test script would have to guess camera extrinsics, which
-    # generally makes I_\theta(y) incomparable across runs.
     meta["cameras"] = []
     for cam in cameras:
         cam_entry = {
@@ -521,12 +629,10 @@ def generate_multiview_randomlag_dataset_npz(
             "R_wc": np.asarray(getattr(cam, "R_wc")).tolist(),
             "C_w": np.asarray(getattr(cam, "C_w")).tolist(),
         }
-        # OrthoCamera fields
         if hasattr(cam, "scale"):
             cam_entry["scale"] = float(getattr(cam, "scale"))
         if hasattr(cam, "offset"):
             cam_entry["offset"] = np.asarray(getattr(cam, "offset")).tolist()
-        # PinholeCamera fields (if ever used)
         if hasattr(cam, "fx"):
             cam_entry["fx"] = float(getattr(cam, "fx"))
         if hasattr(cam, "fy"):
@@ -537,7 +643,7 @@ def generate_multiview_randomlag_dataset_npz(
             cam_entry["cy"] = float(getattr(cam, "cy"))
         meta["cameras"].append(cam_entry)
 
-    # Save
+    # Save (same core keys as before, plus optional provenance arrays)
     payload = {
         "Y0": Y0,
         "Y1": Y1,
@@ -546,6 +652,7 @@ def generate_multiview_randomlag_dataset_npz(
         "k1": k1,
         "lag": lag,
         "x0": X0,
+
         "Y0_time": Y0_time,
         "Y1_time": Y1_time,
         "traj_id_time": traj_id_time,
@@ -555,9 +662,16 @@ def generate_multiview_randomlag_dataset_npz(
 
         "t": t.astype(np.float64),
         "meta_json": json.dumps(meta),
+
+        # provenance arrays
+        "exp_id_by_traj": exp_id_by_traj,
+        "params_by_traj": params_by_traj,         # columns [m, l, g]
+        "exp_id_pairs": exp_id_pairs,
+        "exp_id_time_pairs": exp_id_time_pairs,
     }
+
     if save_full_trajectories:
-        payload["Y"] = Y  # raw
+        payload["Y"] = Y
         payload["Y_aug"] = Y_aug
 
     np.savez_compressed(out_path, **payload)
@@ -573,8 +687,6 @@ if __name__ == "__main__":
     p = SphericalPendulumParams(m=1.0, l=1.0, g=9.81)
 
     # Initial condition:
-    # theta in (0, pi), phi arbitrary.
-    # p_phi is conserved and controls precession; p_theta sets initial polar speed.
     x0 = [
         np.deg2rad(35.0),  # theta0
         np.deg2rad(10.0),  # phi0
@@ -585,43 +697,44 @@ if __name__ == "__main__":
     # Simulate
     t, state = simulate_spherical_pendulum(x0, t_span=(0.0, 12.0), dt=0.01, params=p)
 
-    # Choose multiple points along the rod (as if you track several markers)
-    # s=1 is the bob, s<1 are interior markers.
-    s_list = [0.3, 0.6, 1.00]  # 3 points along the rod
+    # Choose multiple points along the rod (example single-trajectory visualization)
+    s_list = [0.3, 0.6, 1.00]
     points_w = trajectory_points_world(state, l=p.l, s_list=s_list)  # (T,N,3)
 
     # Define a camera viewpoint (single fixed angle)
-    # World-to-camera rotation: tilt down and yaw to get a generic view.
     R_wc = rotation_matrix_from_euler_xyz(rx=np.deg2rad(-20), ry=np.deg2rad(30), rz=np.deg2rad(0))
-    C_w = np.array([0.0, 0.0, -3.0], dtype=float)  # camera located "behind" origin
+    C_w = np.array([0.0, 0.0, -3.0], dtype=float)
 
     # Orthographic camera
     cam = OrthoCamera(R_wc=R_wc, C_w=C_w, scale=300.0, offset=np.array([320.0, 240.0]))
 
-    # Pinhole camera:
-    # cam = PinholeCamera(R_wc=R_wc, C_w=C_w, fx=900, fy=900, cx=320, cy=240)
-
     # Project to 2D "video measurements"
-    y_img = project_trajectory(points_w, cam, noise_std=0.5)  # add pixel noise
+    y_img = project_trajectory(points_w, cam, noise_std=0.5)
 
-    # At this point:
-    # - state is the true (theta,phi,p_theta,p_phi) trajectory
-    # - points_w are the 3D marker trajectories
-    # - y_img are the observed 2D measurements
     # Example: generate a multi-view dataset with random time-lag pairs.
-    # This writes an .npz file containing (Y0, Y1, traj_id, k0, k1, lag, ...)
-    out_file = os.path.join(os.path.dirname(__file__), "spherical_pendulum_pairs_multiview_randomlag.npz")
+    out_file = os.path.join(os.path.dirname(__file__), "spherical_pendulum_pairs_multiview_randomlag_multi_exp.npz")
     generate_multiview_randomlag_dataset_npz(
         out_path=out_file,
-        n_traj=50,
+        n_traj=200,                    # total trajectories across all experiments
+        n_experiments=5,
+        m_range=(0.5, 2.0),
+        l_range=(0.7, 1.5),
+        vary_params_across_experiments=True,
         t_span=(0.0, 12.0),
         dt=0.02,
-        params=p,
+        params=SphericalPendulumParams(m=1.0, l=1.0, g=9.81),  # g used as fixed gravity
+
+        # Original fractional markers (kept for backward compatibility; ignored if fixed_marker_radii is set)
         s_list=(0.33, 0.66, 1.0),
+
+        # NEW: fixed absolute marker radii across all experiments (must fit on shortest rod: min l = 0.7)
+        #fixed_marker_radii=(0.2, 0.4, 0.6),
+
         cameras=default_two_cameras(),
         noise_std=0.1,
         seed=0,
         n_max_lag=50,
         save_full_trajectories=True,
+        lag_time=1,
     )
     print(f"Wrote dataset: {out_file}")

@@ -139,6 +139,34 @@ def build_features_matching_checkpoint(Y_raw: np.ndarray, dt: float, m_expected:
         f"(and augmented would be {2*m_raw})."
     )
 
+def marker_s_list_for_params_from_meta(meta: dict, params: sp.SphericalPendulumParams) -> list[float]:
+    """
+    Reconstruct the marker parameterization used during training.
+
+    If meta indicates absolute marker radii, convert to per-experiment s_list = r / l.
+    Otherwise fall back to fractional s_list directly.
+    """
+    mode = meta.get("marker_parameterization", "fractional_s_list")
+    if mode == "absolute_radii":
+        radii = meta.get("fixed_marker_radii", None)
+        if radii is None:
+            raise RuntimeError(
+                "Checkpoint meta says marker_parameterization='absolute_radii' "
+                "but fixed_marker_radii is missing."
+            )
+        radii = [float(r) for r in radii]
+        if params.l <= 0:
+            raise ValueError(f"Invalid rod length params.l={params.l}")
+        if any(r > params.l + 1e-12 for r in radii):
+            raise ValueError(
+                f"Some fixed marker radii {radii} exceed rod length l={params.l}."
+            )
+        return [float(r / params.l) for r in radii]
+
+    # Backward-compatible old behavior
+    s_list = meta.get("s_list", [0.33, 0.66, 1.0])
+    return [float(s) for s in s_list]
+
 
 # ----------------------------
 # Physics helpers: energy / constraints in (theta,phi,p_theta,p_phi)
@@ -326,7 +354,7 @@ def hamiltonian_from_state(state: np.ndarray, params: sp.SphericalPendulumParams
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", type=str, default="invariant_model.pt", help="Trained model checkpoint")
+    ap.add_argument("--ckpt", type=str, default="invariant_model_noether.pt", help="Trained model checkpoint")
     ap.add_argument("--t_final", type=float, default=12.0, help="Final time")
     ap.add_argument("--dt", type=float, default=None, help="Time step (default: training dt from checkpoint meta)")
     ap.add_argument("--noise_std", type=float, default=None, help="Measurement noise std (default: training noise from meta)")
@@ -346,11 +374,38 @@ def main():
 
     device = torch.device(args.device)
 
-    # ---- load checkpoint ----
+    # ---- load checkpoint FIRST (fixes UnboundLocalError on ckpt) ----
     ckpt = torch.load(args.ckpt, map_location="cpu")
     if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
         raise ValueError("Checkpoint format not recognized. Expected a dict with 'model_state_dict'.")
 
+    # ---- provenance prints (safe now that ckpt exists) ----
+    print("Checkpoint path:", args.ckpt)
+    print("Checkpoint data_path:", ckpt.get("data_path", "<missing>"))
+    print("Checkpoint seed:", ckpt.get("seed", "<missing>"))
+    print("Checkpoint best_val_inv:", ckpt.get("best_val_inv", "<missing>"))
+
+    # Parse meta once
+    meta = ckpt.get("meta", {})
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except Exception:
+            meta = {}
+
+    if isinstance(meta, dict):
+        print("Meta keys:", sorted(list(meta.keys())))
+        print("multi_experiment:", meta.get("multi_experiment", False))
+        print("n_experiments:", meta.get("n_experiments", 1))
+        if "experiments" in meta:
+            print("Experiments:")
+            for e in meta["experiments"]:
+                print(" ", e)
+    else:
+        print("Meta keys: <meta is not a dict>", type(meta))
+        meta = {}
+
+    # ---- rebuild model ----
     m = int(ckpt["m"])
     width = int(ckpt.get("width", 256))
     depth = int(ckpt.get("depth", 4))
@@ -361,7 +416,7 @@ def main():
     model.to(device)
     model.eval()
 
-    # Normalizer
+    # ---- normalizer ----
     norm_mean = ckpt.get("normalizer_mean", None)
     norm_std = ckpt.get("normalizer_std", None)
     if norm_mean is not None and norm_std is not None:
@@ -371,33 +426,40 @@ def main():
         norm_mean_t = None
         norm_std_t = None
 
-    # Meta
-    meta = ckpt.get("meta", {})
-    if isinstance(meta, str):
-        try:
-            meta = json.loads(meta)
-        except Exception:
-            meta = {}
-
+    # ---- cameras / measurement settings from checkpoint meta ----
     cameras = build_cameras_from_meta(meta)
 
-    # s_list
-    s_list = meta.get("s_list", [0.33, 0.66, 1.0])
-    s_list = [float(s) for s in s_list]
+    # ---- physical params for evaluation ----
+    # If checkpoint came from a multi-experiment dataset, choose one experiment explicitly (default: first).
+    if meta.get("multi_experiment", False) and "experiments" in meta and len(meta["experiments"]) > 0:
+        e0 = meta["experiments"][0]
+        params = sp.SphericalPendulumParams(
+            m=float(e0.get("m", 1.0)),
+            l=float(e0.get("l", 1.0)),
+            g=float(e0.get("g", meta.get("g_fixed", 9.81))),
+        )
+        print(f"Using experiment 0 params for evaluation: m={params.m}, l={params.l}, g={params.g}")
+    else:
+        params = sp.SphericalPendulumParams(
+            m=float(meta.get("m", 1.0)),
+            l=float(meta.get("l", 1.0)),
+            g=float(meta.get("g", 9.81)),
+        )
+        print(f"Using single-experiment/default params for evaluation: m={params.m}, l={params.l}, g={params.g}")
 
-    # Physical params
-    params = sp.SphericalPendulumParams(
-        m=float(meta.get("m", 1.0)),
-        l=float(meta.get("l", 1.0)),
-        g=float(meta.get("g", 9.81)),
-    )
+    # Marker layout (must match training-time parameterization)
+    s_list = marker_s_list_for_params_from_meta(meta, params)
+    print("Marker parameterization:", meta.get("marker_parameterization", "fractional_s_list"))
+    if meta.get("marker_parameterization", "fractional_s_list") == "absolute_radii":
+        print("Fixed marker radii (m):", meta.get("fixed_marker_radii"))
+    print("Effective s_list for current params:", s_list)
 
     rng = np.random.default_rng(args.seed)
     dt = float(args.dt) if args.dt is not None else float(meta.get("dt", 0.01))
     noise_std = float(args.noise_std) if args.noise_std is not None else float(meta.get("noise_std", 0.0))
     t_span = (0.0, float(args.t_final))
 
-    # Choose special ICs
+    # ---- structured ICs ----
     qs, labels = make_special_initial_conditions(
         rng=rng,
         params=params,
@@ -407,7 +469,8 @@ def main():
         min_dpphi=float(args.min_dpphi),
     )
 
-    fig = plt.figure()
+    # Figure 1: time traces
+    fig1 = plt.figure()
     ax = plt.gca()
 
     for q, lab in zip(qs, labels):
@@ -423,14 +486,11 @@ def main():
         )
         Y = build_features_matching_checkpoint(Y_raw, dt=dt, m_expected=m)
 
-        # Evaluate I_theta(t)
         with torch.no_grad():
             x = torch.from_numpy(Y.astype(np.float32)).to(device)
             if norm_mean_t is not None and norm_std_t is not None:
                 x = (x - norm_mean_t) / norm_std_t
             I = model(x).detach().cpu().numpy()
-
-            window_length = 51   # try 21, 51, 101 depending on dt and noise
 
         I_plot = I
         if args.savgol:
@@ -445,8 +505,8 @@ def main():
                 wl = po + 3
                 if wl % 2 == 0:
                     wl += 1
-
-            I_plot = savgol_filter(I_plot, window_length=wl, polyorder=po)
+            if wl >= 3 and wl > po:
+                I_plot = savgol_filter(I_plot, window_length=wl, polyorder=po)
 
         ax.plot(t, I_plot, label=lab)
 
@@ -455,24 +515,21 @@ def main():
     ax.set_ylabel(r"$I_\theta$")
     ax.grid(True)
     ax.legend(loc="best", fontsize=8)
+    fig1.tight_layout()
 
     # -------------------------------------------------
-    # Scatter plot: Hamiltonian vs learned invariant
+    # Figure 2: scatter plot H vs I
     # -------------------------------------------------
-
     H_all = []
     I_all = []
 
     n_traj_scatter = 40
     max_points_per_traj = 250
-
     rng_scatter = np.random.default_rng(args.seed + 12345)
 
     for _ in range(n_traj_scatter):
         x0 = sample_initial_condition(rng_scatter)
-        t, state = sp.simulate_spherical_pendulum(
-            x0, t_span=t_span, dt=dt, params=params
-        )
+        t, state = sp.simulate_spherical_pendulum(x0, t_span=t_span, dt=dt, params=params)
 
         H = hamiltonian_from_state(state, params)
 
@@ -492,7 +549,6 @@ def main():
                 x = (x - norm_mean_t) / norm_std_t
             I = model(x).cpu().numpy()
 
-        # Subsample time points
         T = len(t)
         if T > max_points_per_traj:
             idx = rng_scatter.choice(T, size=max_points_per_traj, replace=False)
@@ -505,12 +561,13 @@ def main():
     H_all = np.concatenate(H_all)
     I_all = np.concatenate(I_all)
 
-    plt.figure()
+    fig2 = plt.figure()
     plt.scatter(H_all, I_all, s=8, alpha=0.35)
     plt.xlabel(r"Hamiltonian $H$")
     plt.ylabel(r"Learned invariant $I_\theta$")
     plt.title(r"$I_\theta$ vs Hamiltonian")
     plt.grid(True)
+    fig2.tight_layout()
 
     corr = np.corrcoef(H_all, I_all)[0, 1]
     print(f"Correlation corr(H, I_theta) = {corr:.6f}")
@@ -520,14 +577,14 @@ def main():
         max_points_per_traj: Optional[int] = None,
         seed_offset: int = 54321,
     ):
-        rng_scatter = np.random.default_rng(args.seed + seed_offset)
+        rng_scatter_local = np.random.default_rng(args.seed + seed_offset)
 
         H_bar = []
         I_bar = []
 
         for _ in range(n_traj_scatter):
-            x0 = sample_initial_condition(rng_scatter)
-            t, state = sp.simulate_spherical_pendulum(x0, t_span=t_span, dt=dt, params=params)
+            x0 = sample_initial_condition(rng_scatter_local)
+            t_loc, state = sp.simulate_spherical_pendulum(x0, t_span=t_span, dt=dt, params=params)
 
             H = hamiltonian_from_state(state, params)
 
@@ -537,12 +594,12 @@ def main():
                 s_list=s_list,
                 cameras=cameras,
                 noise_std=noise_std,
-                rng=rng_scatter,
+                rng=rng_scatter_local,
             )
             Y = build_features_matching_checkpoint(Y_raw, dt=dt, m_expected=m)
 
-            if max_points_per_traj is not None and len(t) > max_points_per_traj:
-                idx = rng_scatter.choice(len(t), size=max_points_per_traj, replace=False)
+            if max_points_per_traj is not None and len(t_loc) > max_points_per_traj:
+                idx = rng_scatter_local.choice(len(t_loc), size=max_points_per_traj, replace=False)
                 Y = Y[idx]
                 H = H[idx]
 
@@ -558,40 +615,188 @@ def main():
         H_bar = np.array(H_bar, dtype=np.float64)
         I_bar = np.array(I_bar, dtype=np.float64)
 
-        corr = float(np.corrcoef(H_bar, I_bar)[0, 1])
-        print(f"Correlation corr(mean(H), mean(I_theta)) = {corr:.6f}")
+        corr_bar_local = float(np.corrcoef(H_bar, I_bar)[0, 1])
+        print(f"Correlation corr(mean(H), mean(I_theta)) = {corr_bar_local:.6f}")
 
-        # --- Create the mean-scatter figure FIRST ---
-        plt.figure()
+        fig3 = plt.figure()
         plt.scatter(H_bar, I_bar, s=18, alpha=0.7)
         plt.xlabel(r"Trajectory mean Hamiltonian $\bar H$")
         plt.ylabel(r"Trajectory mean invariant $\overline{I_\theta}$")
         plt.title(r"Diagnostic: $\overline{I_\theta}$ vs $\bar H$ (trajectory means)")
         plt.grid(True)
 
-        # --- Now add best-fit line to THIS figure ---
-        a, b = np.polyfit(H_bar, I_bar, deg=1)
-        H_line = np.linspace(H_bar.min(), H_bar.max(), 300)
-        I_line = a * H_line + b
-        plt.plot(H_line, I_line, "k--", linewidth=2,
-                label=rf"best fit: $I \approx {a:.3f} H + {b:.3f}$")
-        plt.legend()
+        # Best-fit line (guard against degenerate input)
+        if len(H_bar) >= 2 and np.std(H_bar) > 0:
+            a, b = np.polyfit(H_bar, I_bar, deg=1)
+            H_line = np.linspace(H_bar.min(), H_bar.max(), 300)
+            I_line = a * H_line + b
+            plt.plot(
+                H_line, I_line, "k--", linewidth=2,
+                label=rf"best fit: $I \approx {a:.3f} H + {b:.3f}$"
+            )
+            plt.legend()
 
-        return H_bar, I_bar, corr
-
-    plt.tight_layout()
+        fig3.tight_layout()
+        return H_bar, I_bar, corr_bar_local
 
     H_bar, I_bar, corr_bar = traj_mean_scatter(
-    n_traj_scatter=80,
-    max_points_per_traj=300,   # adjust or set None for all points
+        n_traj_scatter=80,
+        max_points_per_traj=300,
     )
 
-    if args.save:
-        plt.savefig(args.save, dpi=200)
-        print(f"Saved plot to: {args.save}")
+    PPHI_all = []
+    I_pphi_all = []
 
-    if args.show or not args.save:
-        plt.show()
+    n_traj_scatter_pphi = 40
+    max_points_per_traj_pphi = 250
+
+    rng_scatter_pphi = np.random.default_rng(args.seed + 24680)
+
+    for _ in range(n_traj_scatter_pphi):
+        x0 = sample_initial_condition(rng_scatter_pphi)
+        t_pphi, state_pphi = sp.simulate_spherical_pendulum(
+            x0, t_span=t_span, dt=dt, params=params
+        )
+
+        # p_phi is constant along each trajectory, but we replicate across time
+        # so this scatter mirrors the H-vs-I pointwise plotting style.
+        pphi = state_pphi[:, 3].copy()
+
+        Y_raw_pphi = multiview_measurements(
+            state=state_pphi,
+            params=params,
+            s_list=s_list,
+            cameras=cameras,
+            noise_std=noise_std,
+            rng=rng_scatter_pphi,
+        )
+        Y_pphi = build_features_matching_checkpoint(Y_raw_pphi, dt=dt, m_expected=m)
+
+        with torch.no_grad():
+            x_pphi = torch.from_numpy(Y_pphi.astype(np.float32)).to(device)
+            if norm_mean_t is not None and norm_std_t is not None:
+                x_pphi = (x_pphi - norm_mean_t) / norm_std_t
+            I_pphi = model(x_pphi).cpu().numpy()
+
+        # Subsample time points
+        T_pphi = len(t_pphi)
+        if T_pphi > max_points_per_traj_pphi:
+            idx = rng_scatter_pphi.choice(T_pphi, size=max_points_per_traj_pphi, replace=False)
+            pphi = pphi[idx]
+            I_pphi = I_pphi[idx]
+
+        PPHI_all.append(pphi)
+        I_pphi_all.append(I_pphi)
+
+    PPHI_all = np.concatenate(PPHI_all)
+    I_pphi_all = np.concatenate(I_pphi_all)
+
+    plt.figure()
+    plt.scatter(PPHI_all, I_pphi_all, s=8, alpha=0.35)
+    plt.xlabel(r"Angular momentum $p_\phi$")
+    plt.ylabel(r"Learned invariant $I_\theta$")
+    plt.title(r"$I_\theta$ vs $p_\phi$")
+    plt.grid(True)
+
+    corr_pphi = np.corrcoef(PPHI_all, I_pphi_all)[0, 1]
+    print(f"Correlation corr(p_phi, I_theta) = {corr_pphi:.6f}")
+
+    # Optional: trajectory-mean diagnostic for p_phi (cleaner since p_phi is constant on trajectories)
+    def traj_mean_scatter_pphi(
+        n_traj_scatter: int = 80,
+        max_points_per_traj: Optional[int] = None,
+        seed_offset: int = 97531,
+    ):
+        rng_scatter_local = np.random.default_rng(args.seed + seed_offset)
+
+        pphi_bar = []
+        I_bar_pphi = []
+
+        for _ in range(n_traj_scatter):
+            x0 = sample_initial_condition(rng_scatter_local)
+            t_loc, state_loc = sp.simulate_spherical_pendulum(
+                x0, t_span=t_span, dt=dt, params=params
+            )
+
+            pphi_loc = state_loc[:, 3]  # constant along trajectory (up to solver noise)
+
+            Y_raw_loc = multiview_measurements(
+                state=state_loc,
+                params=params,
+                s_list=s_list,
+                cameras=cameras,
+                noise_std=noise_std,
+                rng=rng_scatter_local,
+            )
+            Y_loc = build_features_matching_checkpoint(Y_raw_loc, dt=dt, m_expected=m)
+
+            if max_points_per_traj is not None and len(t_loc) > max_points_per_traj:
+                idx = rng_scatter_local.choice(len(t_loc), size=max_points_per_traj, replace=False)
+                Y_loc = Y_loc[idx]
+                pphi_loc = pphi_loc[idx]
+
+            with torch.no_grad():
+                x_loc = torch.from_numpy(Y_loc.astype(np.float32)).to(device)
+                if norm_mean_t is not None and norm_std_t is not None:
+                    x_loc = (x_loc - norm_mean_t) / norm_std_t
+                I_loc = model(x_loc).detach().cpu().numpy()
+
+            pphi_bar.append(float(np.mean(pphi_loc)))
+            I_bar_pphi.append(float(np.mean(I_loc)))
+
+        pphi_bar = np.array(pphi_bar, dtype=np.float64)
+        I_bar_pphi = np.array(I_bar_pphi, dtype=np.float64)
+
+        corr_bar_pphi = float(np.corrcoef(pphi_bar, I_bar_pphi)[0, 1])
+        print(f"Correlation corr(mean(p_phi), mean(I_theta)) = {corr_bar_pphi:.6f}")
+
+        plt.figure()
+        plt.scatter(pphi_bar, I_bar_pphi, s=18, alpha=0.7)
+        plt.xlabel(r"Trajectory mean angular momentum $\overline{p_\phi}$")
+        plt.ylabel(r"Trajectory mean invariant $\overline{I_\theta}$")
+        plt.title(r"Diagnostic: $\overline{I_\theta}$ vs $\overline{p_\phi}$ (trajectory means)")
+        plt.grid(True)
+
+        if len(pphi_bar) >= 2 and np.std(pphi_bar) > 0:
+            a_pphi, b_pphi = np.polyfit(pphi_bar, I_bar_pphi, deg=1)
+            pphi_line = np.linspace(pphi_bar.min(), pphi_bar.max(), 300)
+            I_line_pphi = a_pphi * pphi_line + b_pphi
+            plt.plot(
+                pphi_line,
+                I_line_pphi,
+                "k--",
+                linewidth=2,
+                label=rf"best fit: $I \approx {a_pphi:.3f}\,p_\phi + {b_pphi:.3f}$"
+            )
+            plt.legend()
+
+        return pphi_bar, I_bar_pphi, corr_bar_pphi
+
+    # Run the trajectory-mean p_phi diagnostic
+    pphi_bar, I_bar_pphi, corr_bar_pphi = traj_mean_scatter_pphi(
+        n_traj_scatter=80,
+        max_points_per_traj=300,
+    )
+
+    # Save figures (if requested). If multiple figures exist, save numbered files.
+    if args.save:
+        base, ext = os.path.splitext(args.save)
+        if ext == "":
+            ext = ".png"
+        fig1.savefig(f"{base}_traces{ext}", dpi=200)
+        fig2.savefig(f"{base}_scatter_H_vs_I{ext}", dpi=200)
+        plt.figure(plt.get_fignums()[-1])  # current is typically the traj-mean figure
+        plt.gcf().savefig(f"{base}_trajmean_H_vs_I{ext}", dpi=200)
+        print(f"Saved plots to: {base}_traces{ext}, {base}_scatter_H_vs_I{ext}, {base}_trajmean_H_vs_I{ext}")
+
+    # Safer show handling (avoids ugly Tk teardown traceback after Ctrl+C)
+    try:
+        if args.show or not args.save:
+            plt.show()
+    except KeyboardInterrupt:
+        print("Plot display interrupted by user (Ctrl+C).")
+    finally:
+        plt.close("all")
 
 
 if __name__ == "__main__":

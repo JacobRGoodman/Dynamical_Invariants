@@ -602,10 +602,10 @@ def main():
     p = argparse.ArgumentParser()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    default_data = os.path.join(script_dir, "spherical_pendulum_pairs_multiview_randomlag.npz")
+    default_data = os.path.join(script_dir, "spherical_pendulum_pairs_multiview_randomlag_multi_exp.npz")
 
     p.add_argument("--data", type=str, default=default_data)
-    p.add_argument("--out", type=str, default="invariant_model.pt")
+    p.add_argument("--out", type=str, default="invariant_model_noether.pt")
     p.add_argument("--epochs", type=int, default=200)
     p.add_argument("--batch_size", type=int, default=2048)
     p.add_argument("--lr", type=float, default=2e-3)
